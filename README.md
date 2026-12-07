@@ -1,298 +1,885 @@
-//@version=6
-indicator("Gold FlowMap Pro — Bookmap-Style Chart Heatmap", shorttitle="Gold FlowMap Pro", overlay=true, max_boxes_count=500, max_lines_count=100, max_labels_count=100)
+<div align="center">
 
-// ============================================================================
-// IMPORTANT DATA LIMITATION
-// ============================================================================
-// This is a chart-based order-flow approximation. Pine Script indicators do
-// not receive the complete historical Level-2 order book, so this script cannot
-// reproduce true resting-liquidity, queue-position, spoofing, or cancellation
-// history. It estimates directional pressure from OHLCV and lower-timeframe
-// intrabars, then renders a professional price/volume heatmap.
-// For the most meaningful results, use COMEX GC/MGC futures with reliable
-// exchange volume. Spot XAUUSD volume is usually broker-specific tick volume.
-// ============================================================================
+Gold FlowMap Pro
 
-// ----------------------------- Inputs ---------------------------------------
-groupCore = "Core Heatmap"
-lookback = input.int(120, "Profile lookback bars", minval=20, maxval=500, group=groupCore)
-bins = input.int(48, "Price bins", minval=12, maxval=120, group=groupCore)
-profileWidth = input.int(36, "Heatmap width (bars)", minval=10, maxval=100, group=groupCore)
-sourceMode = input.string("Intrabar when available", "Pressure source", options=["Intrabar when available", "Candle estimate only"], group=groupCore)
-lowerTf = input.timeframe("1", "Lower timeframe for pressure", group=groupCore)
-heatmapMode = input.string("Total volume", "Heatmap intensity", options=["Total volume", "Buy volume", "Sell volume", "Delta magnitude"], group=groupCore)
-useLogScale = input.bool(false, "Use logarithmic intensity", group=groupCore)
+A professional, Bookmap-inspired order-flow heatmap for TradingView
 
-// Profile calculations
-groupProfile = "Profile Levels"
-showPOC = input.bool(true, "Show POC", group=groupProfile)
-showValueArea = input.bool(true, "Show value area", group=groupProfile)
-valueAreaPct = input.float(70.0, "Value area %", minval=50, maxval=95, step=1, group=groupProfile)
-showHVN = input.bool(true, "Show HVN/LVN markers", group=groupProfile)
-hvnThreshold = input.float(1.50, "HVN threshold × average bin", minval=1.05, maxval=5, step=0.05, group=groupProfile)
-lvnThreshold = input.float(0.35, "LVN threshold × average bin", minval=0.05, maxval=0.95, step=0.05, group=groupProfile)
 
-// Zones and signals
-groupSignals = "Flow Signals"
-showZones = input.bool(true, "Show absorption-style zones", group=groupSignals)
-zoneLookback = input.int(30, "Zone reference lookback", minval=5, maxval=100, group=groupSignals)
-absorptionFactor = input.float(1.80, "Absorption volume × average", minval=1.0, maxval=5.0, step=0.05, group=groupSignals)
-wickFactor = input.float(0.45, "Wick/range factor", minval=0.1, maxval=0.9, step=0.05, group=groupSignals)
-deltaThreshold = input.float(0.60, "Strong delta threshold", minval=0.1, maxval=1.0, step=0.05, group=groupSignals)
-showSignals = input.bool(true, "Show pressure markers", group=groupSignals)
 
-// Display
-groupDisplay = "Display"
-showCandleTint = input.bool(true, "Tint candles by pressure", group=groupDisplay)
-showDeltaPanel = input.bool(true, "Show delta ribbon", group=groupDisplay)
-showLabels = input.bool(true, "Show profile labels", group=groupDisplay)
-showStats = input.bool(true, "Show statistics table", group=groupDisplay)
-colorTheme = input.string("Professional dark", "Color theme", options=["Professional dark", "Classic green/red"], group=groupDisplay)
 
-// ----------------------------- Colors ---------------------------------------
-color buyCol = colorTheme == "Professional dark" ? color.rgb(0, 210, 170) : color.rgb(0, 180, 80)
-color sellCol = colorTheme == "Professional dark" ? color.rgb(245, 75, 105) : color.rgb(220, 40, 40)
-color neutralCol = color.rgb(120, 140, 165)
-color pocCol = color.rgb(255, 205, 70)
-color vaCol = color.rgb(120, 170, 255)
-color bgCol = color.rgb(14, 19, 28)
 
-// ----------------------------- Helpers --------------------------------------
-f_clamp(float x, float lo, float hi) => math.max(lo, math.min(hi, x))
-f_safeDiv(float a, float b) => b == 0.0 ? 0.0 : a / b
-f_pressure(float o, float h, float l, float c, float v) =>
-    float r = math.max(h - l, syminfo.mintick)
-    // Close-location pressure: close near high implies buying, near low selling.
-    float closePressure = f_clamp((c - l) / r * 2.0 - 1.0, -1.0, 1.0)
-    // Body pressure reduces the effect of doji candles.
-    float bodyPressure = f_clamp((c - o) / r * 2.0, -1.0, 1.0)
-    float p = f_clamp(closePressure * 0.65 + bodyPressure * 0.35, -1.0, 1.0)
-    [v * math.max(p, 0), v * math.max(-p, 0), v * p]
 
-// ---------------------- Lower-timeframe pressure ----------------------------
-// Arrays are returned from request.security_lower_tf and aggregated on each bar.
-[ltBuy, ltSell, ltDelta] = request.security_lower_tf(syminfo.tickerid, lowerTf, f_pressure(open, high, low, close, volume))
-float buyVol = 0.0
-float sellVol = 0.0
-float deltaVol = 0.0
-if sourceMode == "Intrabar when available" and array.size(ltBuy) > 0
-    for i = 0 to array.size(ltBuy) - 1
-        buyVol += array.get(ltBuy, i)
-        sellVol += array.get(ltSell, i)
-        deltaVol += array.get(ltDelta, i)
-else
-    [b0, s0, d0] = f_pressure(open, high, low, close, volume)
-    buyVol := b0
-    sellVol := s0
-    deltaVol := d0
 
-float totalVol = math.max(buyVol + sellVol, volume)
-float deltaRatio = f_safeDiv(deltaVol, totalVol)
-float avgVol = ta.sma(totalVol, zoneLookback)
 
-// ---------------------- Rolling price profile -------------------------------
-var array<float> totalBins = array.new_float()
-var array<float> buyBins = array.new_float()
-var array<float> sellBins = array.new_float()
-var array<box> heatBoxes = array.new_box()
-var line pocLine = na
-var line vahLine = na
-var line valLine = na
-var label pocLabel = na
-var label vahLabel = na
-var label valLabel = na
 
-float hiProfile = ta.highest(high, lookback)
-float loProfile = ta.lowest(low, lookback)
-float span = math.max(hiProfile - loProfile, syminfo.mintick * bins)
-float step = span / bins
 
-// Rebuild the profile only on the last visible/realtime bar. This keeps the
-// drawing objects bounded and avoids creating an object for every historical bar.
-if barstate.islast
-    array.clear(totalBins)
-    array.clear(buyBins)
-    array.clear(sellBins)
-    for b = 0 to bins - 1
-        array.push(totalBins, 0.0)
-        array.push(buyBins, 0.0)
-        array.push(sellBins, 0.0)
 
-    // Allocate each historical candle's volume to the bins intersecting its range.
-    // Volume is distributed evenly across intersecting bins to avoid assigning
-    // the entire candle to its close and to produce a stable profile.
-    for n = 0 to lookback - 1
-        if not na(high[n]) and not na(low[n]) and not na(volume[n])
-            float barRange = math.max(high[n] - low[n], syminfo.mintick)
-            int firstBin = int(f_clamp(math.floor((low[n] - loProfile) / step), 0, bins - 1))
-            int lastBin = int(f_clamp(math.floor((high[n] - loProfile) / step), 0, bins - 1))
-            int touched = math.max(lastBin - firstBin + 1, 1)
-            float nBuy = buyVol[n]
-            float nSell = sellVol[n]
-            // If an older bar has no lower-TF series value, use its candle estimate.
-            if na(nBuy) or na(nSell)
-                [fallbackBuy, fallbackSell, _fallbackDelta] = f_pressure(open[n], high[n], low[n], close[n], volume[n])
-                nBuy := fallbackBuy
-                nSell := fallbackSell
-            for b = firstBin to lastBin
-                float addBuy = nBuy / touched
-                float addSell = nSell / touched
-                array.set(buyBins, b, array.get(buyBins, b) + addBuy)
-                array.set(sellBins, b, array.get(sellBins, b) + addSell)
-                array.set(totalBins, b, array.get(totalBins, b) + addBuy + addSell)
 
-    // Find maximum bin and value-area seed.
-    float maxBinVol = 0.0
-    int pocIndex = 0
-    float profileSum = 0.0
-    for b = 0 to bins - 1
-        float bv = array.get(totalBins, b)
-        profileSum += bv
-        if bv > maxBinVol
-            maxBinVol := bv
-            pocIndex := b
 
-    // Draw value-area expansion from POC toward the larger neighboring bin.
-    float targetVA = profileSum * valueAreaPct / 100.0
-    float vaAccum = maxBinVol
-    int vaLow = pocIndex
-    int vaHigh = pocIndex
-    while vaAccum < targetVA and (vaLow > 0 or vaHigh < bins - 1)
-        float below = vaLow > 0 ? array.get(totalBins, vaLow - 1) : -1.0
-        float above = vaHigh < bins - 1 ? array.get(totalBins, vaHigh + 1) : -1.0
-        if above >= below and vaHigh < bins - 1
-            vaHigh += 1
-            vaAccum += array.get(totalBins, vaHigh)
-        else if vaLow > 0
-            vaLow -= 1
-            vaAccum += array.get(totalBins, vaLow)
-        else
-            break
 
-    float pocPrice = loProfile + (pocIndex + 0.5) * step
-    float vahPrice = loProfile + (vaHigh + 1.0) * step
-    float valPrice = loProfile + vaLow * step
 
-    // Delete previous heatmap objects before redrawing the current profile.
-    if array.size(heatBoxes) > 0
-        for bx = 0 to array.size(heatBoxes) - 1
-            box.delete(array.get(heatBoxes, bx))
-    array.clear(heatBoxes)
 
-    float meanBin = f_safeDiv(profileSum, bins)
-    float maxIntensity = 0.0
-    for b = 0 to bins - 1
-        float raw = switch heatmapMode
-            "Buy volume" => array.get(buyBins, b)
-            "Sell volume" => array.get(sellBins, b)
-            "Delta magnitude" => math.abs(array.get(buyBins, b) - array.get(sellBins, b))
-            => array.get(totalBins, b)
-        maxIntensity := math.max(maxIntensity, raw)
 
-    int leftX = math.max(0, bar_index - profileWidth)
-    int rightX = bar_index + 1
-    for b = 0 to bins - 1
-        float raw = switch heatmapMode
-            "Buy volume" => array.get(buyBins, b)
-            "Sell volume" => array.get(sellBins, b)
-            "Delta magnitude" => math.abs(array.get(buyBins, b) - array.get(sellBins, b))
-            => array.get(totalBins, b)
-        float normalized = f_safeDiv(raw, maxIntensity)
-        normalized := useLogScale ? f_safeDiv(math.log(1.0 + normalized * 100.0), math.log(101.0)) : normalized
-        int width = int(math.round(normalized * profileWidth))
-        int x1 = math.max(leftX, rightX - math.max(width, 1))
-        float top = loProfile + (b + 1.0) * step
-        float bottom = loProfile + b * step
-        float sideDelta = array.get(buyBins, b) - array.get(sellBins, b)
-        color base = heatmapMode == "Sell volume" ? sellCol : heatmapMode == "Buy volume" ? buyCol : sideDelta >= 0 ? buyCol : sellCol
-        int alpha = 92 - int(math.round(normalized * 72.0))
-        array.push(heatBoxes, box.new(x1, top, rightX, bottom, bgcolor=color.new(base, alpha), border_color=color.new(base, 100)))
 
-    // Replace profile lines and labels.
-    if not na(pocLine)
-        line.delete(pocLine)
-    if not na(vahLine)
-        line.delete(vahLine)
-    if not na(valLine)
-        line.delete(valLine)
-    if not na(pocLabel)
-        label.delete(pocLabel)
-    if not na(vahLabel)
-        label.delete(vahLabel)
-    if not na(valLabel)
-        label.delete(valLabel)
 
-    if showPOC
-        pocLine := line.new(leftX, pocPrice, rightX, pocPrice, color=pocCol, width=2, style=line.style_solid)
-        if showLabels
-            pocLabel := label.new(rightX, pocPrice, " POC " + str.tostring(pocPrice, format.mintick), style=label.style_label_left, textcolor=color.black, color=pocCol, size=size.small)
-    if showValueArea
-        vahLine := line.new(leftX, vahPrice, rightX, vahPrice, color=vaCol, width=1, style=line.style_dashed)
-        valLine := line.new(leftX, valPrice, rightX, valPrice, color=vaCol, width=1, style=line.style_dashed)
-        if showLabels
-            vahLabel := label.new(rightX, vahPrice, " VAH " + str.tostring(vahPrice, format.mintick), style=label.style_label_left, textcolor=color.white, color=color.new(vaCol, 15), size=size.tiny)
-            valLabel := label.new(rightX, valPrice, " VAL " + str.tostring(valPrice, format.mintick), style=label.style_label_left, textcolor=color.white, color=color.new(vaCol, 15), size=size.tiny)
 
-// --------------------- Candle pressure tint ---------------------------------
-color candleColor = deltaRatio >= deltaThreshold ? color.new(buyCol, 0) : deltaRatio <= -deltaThreshold ? color.new(sellCol, 0) : color.new(neutralCol, 55)
-barcolor(showCandleTint ? candleColor : na)
 
-// --------------------- Delta ribbon -----------------------------------------
-plot(showDeltaPanel ? deltaRatio : na, "Normalized delta", style=plot.style_columns, color=deltaRatio >= 0 ? color.new(buyCol, 35) : color.new(sellCol, 35), histbase=0, display=display.pane)
-plot(showDeltaPanel ? deltaThreshold : na, "Positive delta threshold", color=color.new(buyCol, 70), display=display.pane)
-plot(showDeltaPanel ? -deltaThreshold : na, "Negative delta threshold", color=color.new(sellCol, 70), display=display.pane)
 
-// --------------------- Absorption-style zones -------------------------------
-float candleRange = math.max(high - low, syminfo.mintick)
-float upperWick = high - math.max(open, close)
-float lowerWick = math.min(open, close) - low
-bool highActivity = totalVol > nz(avgVol, totalVol) * absorptionFactor
-bool sellAbsorption = showZones and highActivity and deltaRatio < -deltaThreshold and upperWick / candleRange >= wickFactor
-bool buyAbsorption = showZones and highActivity and deltaRatio > deltaThreshold and lowerWick / candleRange >= wickFactor
-bgcolor(sellAbsorption ? color.new(sellCol, 86) : buyAbsorption ? color.new(buyCol, 86) : na, title="Absorption-style background")
-plotshape(showSignals and buyAbsorption, title="Buy absorption", style=shape.triangleup, location=location.belowbar, color=buyCol, size=size.tiny, text="ABS")
-plotshape(showSignals and sellAbsorption, title="Sell absorption", style=shape.triangledown, location=location.abovebar, color=sellCol, size=size.tiny, text="ABS")
 
-// --------------------- HVN/LVN proxy markers --------------------------------
-float rollingProfileAverage = ta.sma(totalVol, lookback)
-bool hvnBar = totalVol > nz(rollingProfileAverage, totalVol) * hvnThreshold
-bool lvnBar = totalVol < nz(rollingProfileAverage, totalVol) * lvnThreshold
-plotshape(showHVN and hvnBar, title="High activity node proxy", style=shape.circle, location=location.bottom, color=color.new(pocCol, 15), size=size.tiny)
-plotshape(showHVN and lvnBar, title="Low activity node proxy", style=shape.circle, location=location.bottom, color=color.new(vaCol, 40), size=size.tiny)
 
-// --------------------- Statistics table -------------------------------------
-var table stats = table.new(position.top_right, 2, 8, border_width=1, frame_color=color.new(color.white, 80), bgcolor=color.new(bgCol, 8))
-if barstate.islast and showStats
-    table.cell(stats, 0, 0, "GOLD FLOWMAP", text_color=pocCol, bgcolor=color.new(bgCol, 0), text_size=size.small)
-    table.cell(stats, 1, 0, "PRO", text_color=color.white, bgcolor=color.new(bgCol, 0), text_size=size.small)
-    table.cell(stats, 0, 1, "Pressure", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 1, str.tostring(deltaRatio * 100.0, "#.0") + "%", text_color=deltaRatio >= 0 ? buyCol : sellCol, text_size=size.tiny)
-    table.cell(stats, 0, 2, "Buy volume", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 2, str.tostring(buyVol, format.volume), text_color=buyCol, text_size=size.tiny)
-    table.cell(stats, 0, 3, "Sell volume", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 3, str.tostring(sellVol, format.volume), text_color=sellCol, text_size=size.tiny)
-    table.cell(stats, 0, 4, "Delta", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 4, str.tostring(deltaVol, format.volume), text_color=deltaVol >= 0 ? buyCol : sellCol, text_size=size.tiny)
-    table.cell(stats, 0, 5, "Activity", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 5, highActivity ? "HIGH" : "NORMAL", text_color=highActivity ? pocCol : color.silver, text_size=size.tiny)
-    table.cell(stats, 0, 6, "Source", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 6, sourceMode == "Intrabar when available" ? lowerTf + " TF" : "Candle", text_color=color.white, text_size=size.tiny)
-    table.cell(stats, 0, 7, "Warning", text_color=color.silver, text_size=size.tiny)
-    table.cell(stats, 1, 7, "Not true L2", text_color=color.orange, text_size=size.tiny)
 
-// --------------------- Alerts -----------------------------------------------
-alertcondition(ta.crossover(deltaRatio, deltaThreshold), "Strong buying pressure", "Gold FlowMap: strong buying pressure on {{ticker}} at {{close}}")
-alertcondition(ta.crossunder(deltaRatio, -deltaThreshold), "Strong selling pressure", "Gold FlowMap: strong selling pressure on {{ticker}} at {{close}}")
-alertcondition(buyAbsorption, "Buy absorption proxy", "Gold FlowMap: buy-absorption proxy on {{ticker}} at {{close}}")
-alertcondition(sellAbsorption, "Sell absorption proxy", "Gold FlowMap: sell-absorption proxy on {{ticker}} at {{close}}")
-alertcondition(hvnBar, "High activity node proxy", "Gold FlowMap: high-activity node proxy on {{ticker}} at {{close}}")
 
-// ============================================================================
-// HOW TO USE
-// 1. Add to a GC/MGC chart. Use a 1-minute lower timeframe where permitted.
-// 2. Start with 120 lookback bars and 48 bins; raise gradually for more detail.
-// 3. POC = highest-volume price; VAH/VAL = value-area boundaries.
-// 4. Bright profile regions show concentrated estimated activity, not resting L2.
-// 5. ABS markers are absorption-style proxies, not guaranteed reversals.
-// 6. Validate on replay and paper trading before considering live execution.
-// ============================================================================
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Volume concentration. Directional pressure. Delta context. Value-area structure.
+
+Quick Start · Features · How It Works · Limitations
+
+</div>
+
+
+
+
+[!WARNING]
+Data reality: Gold FlowMap Pro is a chart-based order-flow approximation. It is not a true Level-2 order-book heatmap. Pine Script indicators do not receive the complete historical order book required to reconstruct every resting bid, ask, cancellation, queue position, or liquidity movement.
+
+Project Snapshot
+
+Area
+Details
+Platform
+TradingView Pine Editor
+Script version
+Pine Script v6
+Primary market
+COMEX Gold futures (GC, MGC)
+Analysis
+Volume-at-price, pressure, delta, value area, activity, absorption proxies
+Best use
+Replay, research, paper trading, market-structure study
+True Level-2 data
+Not available to standard Pine indicators
+
+
+
+
+Table of Contents
+
+•
+Features
+
+•
+Quick Start
+
+•
+Requirements
+
+•
+Installation in TradingView
+
+•
+Recommended Starting Setup
+
+•
+How the Indicator Works
+
+•
+Input Guide
+
+•
+Reading the Display
+
+•
+Alerts
+
+•
+Performance and Tuning
+
+•
+Limitations
+
+•
+Data and Symbol Guidance
+
+•
+Validation Workflow
+
+•
+GitHub Upload Workflow
+
+•
+Disclaimer
+
+Features
+
+•
+Bookmap-inspired price/volume heatmap
+
+•
+Rolling volume-at-price profile
+
+•
+Total-volume, buy-volume, sell-volume, and delta-magnitude display modes
+
+•
+Lower-timeframe intrabar pressure analysis when available
+
+•
+Candle-based pressure fallback
+
+•
+Estimated buy volume and sell volume
+
+•
+Normalized delta ratio
+
+•
+Point of Control (POC)
+
+•
+Value Area High (VAH)
+
+•
+Value Area Low (VAL)
+
+•
+Configurable value-area percentage
+
+•
+High-Volume Node and Low-Volume Node activity proxies
+
+•
+Absorption-style zone detection
+
+•
+Strong buying and selling pressure markers
+
+•
+Candle tinting based on directional pressure
+
+•
+Optional delta ribbon in the indicator pane
+
+•
+Logarithmic heatmap intensity scaling
+
+•
+Statistics table with current pressure and volume information
+
+•
+Alert conditions for pressure, absorption, and high activity
+
+•
+Configurable professional dark and classic green/red themes
+
+Files
+
+Plain Text
+
+
+.
+├── gold_bookmap_style_heatmap.pine
+└── README.md
+
+
+
+Quick Start
+
+1.
+Download gold_bookmap_style_heatmap.pine.
+
+2.
+Open a GC or MGC chart in TradingView.
+
+3.
+Paste the script into Pine Editor and click Add to chart.
+
+4.
+Start with a 5-minute chart, a 1-minute lower timeframe, 120 lookback bars, and 48 bins.
+
+5.
+Read the heatmap together with POC, VAH, VAL, delta, and the current candle structure.
+
+6.
+Validate every setup in Bar Replay and paper trading before considering live execution.
+
+
+[!TIP]
+Use exchange-traded COMEX futures when possible. Spot XAUUSD volume is often broker-specific tick volume, so the same settings may produce different results across feeds.
+
+Requirements
+
+•
+A TradingView account with Pine Editor access
+
+•
+Pine Script version 6 support
+
+•
+Market data for the instrument being analyzed
+
+•
+Volume data
+
+•
+For intrabar analysis, access to the selected lower timeframe
+
+For the best data quality, use exchange-traded gold futures such as:
+
+•
+COMEX Gold futures: GC
+
+•
+Micro Gold futures: MGC
+
+Spot gold symbols such as XAUUSD may use broker-specific tick volume rather than centralized exchange volume. Results can therefore vary between brokers and data feeds.
+
+Installation in TradingView
+
+1.
+Download gold_bookmap_style_heatmap.pine from this repository.
+
+2.
+Open 
+
+TradingView.
+
+3.
+Open a chart, preferably a GC or MGC futures chart.
+
+4.
+Open Pine Editor at the bottom of the chart.
+
+5.
+Select Open > New blank indicator if necessary.
+
+6.
+Copy the contents of gold_bookmap_style_heatmap.pine.
+
+7.
+Paste the code into the Pine Editor.
+
+8.
+Click Save.
+
+9.
+Click Add to chart.
+
+10.
+Open the indicator settings by clicking the gear icon beside the indicator name.
+
+Recommended starting setup
+
+For a 5-minute gold futures chart, begin with:
+
+Setting
+Recommended value
+Profile lookback bars
+120
+Price bins
+48
+Heatmap width
+36 bars
+Pressure source
+Intrabar when available
+Lower timeframe
+1 minute
+Heatmap intensity
+Total volume
+Value area
+70%
+Absorption volume factor
+1.80
+Strong delta threshold
+0.60
+
+
+
+
+These are starting values, not universal settings. Different instruments, sessions, chart timeframes, and volatility conditions require different calibration.
+
+How the indicator works
+
+1. Directional pressure estimation
+
+The script estimates directional pressure from candle structure. It considers:
+
+•
+Where the close sits inside the candle range
+
+•
+The relationship between the open and close
+
+•
+The candle's total volume
+
+•
+Lower-timeframe intrabars when the selected mode is enabled
+
+A close near the high with positive body movement is interpreted as stronger buying pressure. A close near the low with negative body movement is interpreted as stronger selling pressure.
+
+This is an estimate. Standard OHLCV data does not identify the exact aggressor for every trade.
+
+2. Lower-timeframe analysis
+
+When Intrabar when available is selected, the script requests lower-timeframe data and aggregates the estimated pressure from those intrabars into the current chart bar.
+
+For example:
+
+•
+Chart timeframe: 5 minutes
+
+•
+Lower timeframe: 1 minute
+
+The script estimates pressure for each 1-minute candle and combines those estimates into the 5-minute result.
+
+If lower-timeframe data is unavailable, the script uses the current candle's OHLCV structure as a fallback.
+
+3. Price-bin profile
+
+The selected lookback range is divided into configurable horizontal price bins. Each historical candle's estimated buy and sell volume is distributed across the price bins intersected by that candle's range.
+
+This creates the horizontal heatmap visible on the right side of the chart.
+
+The calculation is an approximation because standard Pine chart data usually does not provide exact volume traded at every individual price level.
+
+4. Heatmap intensity
+
+The heatmap can display four types of intensity:
+
+•
+Total volume: estimated buy volume plus estimated sell volume
+
+•
+Buy volume: estimated buying activity
+
+•
+Sell volume: estimated selling activity
+
+•
+Delta magnitude: absolute difference between estimated buy and sell volume
+
+Brighter regions represent greater relative intensity within the current profile.
+
+5. Point of Control
+
+The POC is the price bin with the highest estimated volume in the selected profile lookback.
+
+The POC is shown as a yellow horizontal line when enabled.
+
+Potential uses include:
+
+•
+Identifying the center of recent accepted activity
+
+•
+Monitoring whether price is accepting or rejecting the current value area
+
+•
+Locating a reference level for replay and trade review
+
+The POC is not automatically support or resistance, and it should not be used by itself as an entry signal.
+
+6. Value Area
+
+The value area is calculated around the POC by expanding toward neighboring bins until the selected percentage of total profile volume is included.
+
+The default is 70%.
+
+•
+VAH: Value Area High
+
+•
+VAL: Value Area Low
+
+Value-area behavior can be studied as follows:
+
+•
+Acceptance inside the value area may indicate balance
+
+•
+Sustained movement outside the value area may indicate directional activity
+
+•
+Rejection back inside the value area may indicate failed expansion
+
+These are analytical ideas, not guaranteed outcomes.
+
+7. High- and low-activity proxies
+
+The indicator marks bars with unusually high or low activity relative to the rolling average.
+
+•
+Yellow markers indicate high-activity-node proxies
+
+•
+Blue markers indicate low-activity-node proxies
+
+These markers are not exact historical volume-profile nodes. They are activity comparisons based on the available chart and intrabar data.
+
+8. Absorption-style zones
+
+The script identifies possible absorption-style conditions when all of the following are broadly present:
+
+•
+Volume is substantially above its recent average
+
+•
+Directional pressure is strong
+
+•
+A large wick appears against the pressure direction
+
+Examples:
+
+•
+Strong estimated selling pressure plus a large upper wick can produce a sell-absorption proxy
+
+•
+Strong estimated buying pressure plus a large lower wick can produce a buy-absorption proxy
+
+The ABS markers are hypotheses for further analysis. They do not prove that a large passive order absorbed aggressive flow.
+
+Input guide
+
+Core Heatmap
+
+Profile lookback bars
+
+Number of historical chart bars used to build the profile.
+
+•
+Lower values react faster
+
+•
+Higher values provide a broader context
+
+•
+Higher values require more calculation and may be visually denser
+
+Price bins
+
+Number of horizontal price levels used to divide the profile range.
+
+•
+Fewer bins create a smoother, broader profile
+
+•
+More bins create more detail
+
+•
+Excessively high values may make the display noisy
+
+Heatmap width
+
+Maximum horizontal width of each heatmap row in bars.
+
+Pressure source
+
+•
+Intrabar when available: uses lower-timeframe estimates and falls back when necessary
+
+•
+Candle estimate only: uses only the current chart timeframe's OHLCV structure
+
+Lower timeframe
+
+The timeframe used for intrabar pressure estimation. A lower timeframe such as 1 minute can provide more detail, subject to TradingView data and plan limits.
+
+Profile Levels
+
+Show POC
+
+Displays the Point of Control line and label.
+
+Show value area
+
+Displays VAH and VAL.
+
+Value area percentage
+
+The portion of total profile volume used to calculate the value area. Common research values range from 68% to 70%, but the correct setting depends on the strategy and market.
+
+Show HVN/LVN markers
+
+Displays high- and low-activity proxy markers.
+
+HVN threshold
+
+Controls how much larger activity must be than the rolling average before it is marked as high activity.
+
+LVN threshold
+
+Controls how far below the rolling average activity must be before it is marked as low activity.
+
+Flow Signals
+
+Show absorption-style zones
+
+Enables background highlighting for possible absorption-style conditions.
+
+Zone reference lookback
+
+Number of bars used to calculate the recent average activity baseline.
+
+Absorption volume × average
+
+The multiple of average activity required for a possible absorption-style condition.
+
+Wick/range factor
+
+The minimum wick-to-range ratio required for the absorption-style test.
+
+Strong delta threshold
+
+The normalized pressure level required for strong buying or selling pressure. A value of 0.60 means estimated delta must be approximately 60% of total estimated volume in one direction.
+
+Display
+
+Tint candles by pressure
+
+Colors candles according to estimated pressure:
+
+•
+Green/teal: buying pressure
+
+•
+Red: selling pressure
+
+•
+Gray/blue: neutral or moderate pressure
+
+Show delta ribbon
+
+Displays normalized delta and threshold lines in the indicator pane.
+
+Show profile labels
+
+Displays the POC, VAH, and VAL labels.
+
+Show statistics table
+
+Displays current pressure, estimated buy volume, estimated sell volume, delta, activity status, data source, and the Level-2 warning.
+
+Reading the display
+
+Heatmap colors
+
+The exact colors depend on the selected theme and heatmap mode.
+
+In the default professional-dark theme:
+
+•
+Teal areas generally represent buying activity
+
+•
+Red areas generally represent selling activity
+
+•
+Yellow represents POC or high-activity references
+
+•
+Blue represents value-area lines or low-activity references
+
+The heatmap is normalized to the strongest row in the current profile. A bright row means high relative intensity within the current lookback, not necessarily a fixed absolute volume threshold.
+
+Useful combinations
+
+Trend continuation study
+
+Look for:
+
+•
+Price holding above or below the value area
+
+•
+Directional delta remaining persistent
+
+•
+High activity appearing in the direction of movement
+
+•
+POC migrating with price
+
+Rejection study
+
+Look for:
+
+•
+Price extending beyond VAH or VAL
+
+•
+A wick against the extension
+
+•
+A strong pressure reading that fails to move price
+
+•
+An absorption-style marker
+
+•
+Return toward the value area
+
+Balance and rotation study
+
+Look for:
+
+•
+Price repeatedly returning to POC
+
+•
+Activity concentrated around a stable profile center
+
+•
+Delta alternating instead of remaining persistent
+
+•
+Movement between VAH and VAL
+
+These patterns should be tested with replay and a documented trading plan.
+
+Alerts
+
+The script includes these alert conditions:
+
+•
+Strong buying pressure
+
+•
+Strong selling pressure
+
+•
+Buy absorption proxy
+
+•
+Sell absorption proxy
+
+•
+High activity node proxy
+
+To create an alert:
+
+1.
+Add the indicator to the chart.
+
+2.
+Click the Alert button in TradingView.
+
+3.
+In the Condition field, select Gold FlowMap Pro.
+
+4.
+Choose the desired alert condition.
+
+5.
+Select the alert frequency.
+
+6.
+Add a message if required.
+
+7.
+Click Create.
+
+Alerts are analytical notifications. They are not trade execution instructions.
+
+Performance and tuning
+
+If the indicator is slow or visually crowded:
+
+1.
+Reduce Profile lookback bars.
+
+2.
+Reduce Price bins.
+
+3.
+Reduce Heatmap width.
+
+4.
+Use a higher lower-timeframe value where appropriate.
+
+5.
+Disable the statistics table or optional markers.
+
+6.
+Avoid loading the indicator on extremely low timeframes with excessive historical data.
+
+If the heatmap is too coarse:
+
+1.
+Increase the number of bins moderately.
+
+2.
+Use a lower chart timeframe.
+
+3.
+Reduce the lookback if the profile covers too broad a price range.
+
+4.
+Use a reliable exchange-volume symbol.
+
+Limitations
+
+This indicator does not provide:
+
+•
+True historical Level-2 order-book reconstruction
+
+•
+Exact resting liquidity at each price
+
+•
+Order-add, order-cancel, or order-move history
+
+•
+Queue position
+
+•
+Reliable spoofing detection
+
+•
+Full exchange order-flow classification
+
+•
+Guaranteed bid/ask aggressor labels from OHLCV alone
+
+•
+Broker-independent spot-gold liquidity
+
+•
+Guaranteed real-time execution signals
+
+A genuine Bookmap-style heatmap normally requires a dedicated Level-2 market-data feed and an application designed to retain and render order-book events over time.
+
+Data and symbol guidance
+
+For centralized order-flow research, start with COMEX futures where exchange volume is available.
+
+For spot XAUUSD:
+
+•
+Volume may be tick volume
+
+•
+The feed may be broker-specific
+
+•
+The profile may differ between brokers
+
+•
+Liquidity shown by one broker is not the complete global spot market
+
+Always verify the exchange, contract, rollover behavior, session settings, and data subscription before comparing results.
+
+Validation workflow
+
+Before using the indicator for live trading:
+
+1.
+Select one instrument and one session.
+
+2.
+Record the chart timeframe and lower timeframe.
+
+3.
+Review historical behavior with TradingView Bar Replay.
+
+4.
+Record POC, VAH, VAL, pressure, and absorption-style events.
+
+5.
+Compare the signal with subsequent price behavior.
+
+6.
+Track false positives and missed moves.
+
+7.
+Test different settings without changing them mid-sample.
+
+8.
+Run the indicator in paper trading.
+
+9.
+Define risk per trade and maximum daily loss separately from the indicator.
+
+10.
+Only consider live use after sufficient out-of-sample testing.
+
+Do not treat a heatmap color, POC, pressure estimate, or absorption marker as a complete trading system.
+
+Suggested repository layout
+
+Plain Text
+
+
+tradingview-gold-flowmap/
+├── README.md
+├── gold_bookmap_style_heatmap.pine
+└── LICENSE
+
+
+
+Suggested GitHub upload workflow
+
+Using the GitHub website:
+
+1.
+Create a new repository.
+
+2.
+Choose a descriptive name such as tradingview-gold-flowmap.
+
+3.
+Add a short description.
+
+4.
+Upload README.md.
+
+5.
+Upload gold_bookmap_style_heatmap.pine.
+
+6.
+Commit the files.
+
+7.
+Confirm that the README renders correctly on the repository home page.
+
+Using Git from a terminal:
+
+Bash
+
+
+git init
+git add README.md gold_bookmap_style_heatmap.pine
+git commit -m "Add Gold FlowMap Pro TradingView indicator"
+git branch -M main
+git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
+git push -u origin main
+
+
+
+Replace YOUR_USERNAME and YOUR_REPOSITORY with your GitHub values.
+
+Disclaimer
+
+This project is provided for educational and research purposes. It is not financial advice, investment advice, or a guarantee of trading performance. Market data can be incomplete, delayed, broker-specific, or incorrectly classified. Trading futures, forex, CFDs, and other leveraged products involves substantial risk, including the possibility of losing more than the initial amount deposited. Test carefully in replay and paper trading before considering live use.
+
+License
+
+No license is granted unless a license file is added to the repository. If you want to allow reuse, modification, and distribution, add an appropriate open-source license such as MIT after reviewing whether it matches your intended terms.
+
